@@ -24,9 +24,9 @@ import {
  * RX is written by the phone. TX notifies lines from the glasses.
  */
 export const GLASSES_BLE = {
-  service: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E",
-  rx: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E",
-  tx: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E",
+  service: "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+  rx: "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+  tx: "6e400003-b5a3-f393-e0a9-e50e24dcca9e",
 } as const;
 
 export type LinkStatus = "disconnected" | "connecting" | "connected" | "error";
