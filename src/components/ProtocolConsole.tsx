@@ -13,6 +13,7 @@ const QUICK = ["Q", "M:1", "M:2", "M:3", "F:P", "B:86"] as const;
 
 interface ProtocolConsoleProps {
   log: GlassesLogEntry[];
+  pendingAcks: string[];
   disabled: boolean;
   mock: boolean;
   onSend: (line: string) => void;
@@ -23,6 +24,7 @@ interface ProtocolConsoleProps {
 
 export function ProtocolConsole({
   log,
+  pendingAcks,
   disabled,
   mock,
   onSend,
@@ -50,6 +52,11 @@ export function ProtocolConsole({
       </div>
       <div className="log" ref={listRef}>
         {log.length === 0 ? <p className="log-empty">Todavía no hay tramas.</p> : null}
+        {pendingAcks.length > 0 ? (
+          <p className="log-empty" role="status">
+            Esperando confirmación: {pendingAcks.join(", ")}
+          </p>
+        ) : null}
         {log.map((entry) => (
           <p key={entry.id} className="log-line" data-dir={entry.dir}>
             <time dateTime={new Date(entry.at).toISOString()}>{CLOCK.format(entry.at)}</time>

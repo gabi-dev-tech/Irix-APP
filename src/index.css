@@ -253,6 +253,7 @@ fieldset:disabled .btn, fieldset:disabled .seg button, fieldset:disabled .preset
 }
 
 .block { display: flex; flex-direction: column; gap: 8px; }
+.field-row { display: grid; gap: 8px; }
 
 .label {
   margin: 0;
@@ -278,6 +279,8 @@ fieldset:disabled .btn, fieldset:disabled .seg button, fieldset:disabled .preset
 
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field span { color: var(--muted); font-size: 0.92rem; }
+.consent-toggle { display: flex; align-items: flex-start; gap: 10px; color: var(--muted); line-height: 1.45; }
+.consent-toggle input { width: 20px; height: 20px; flex: none; accent-color: var(--accent); }
 
 .field input, .field select, .composer input {
   width: 100%;

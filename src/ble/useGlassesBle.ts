@@ -39,6 +39,11 @@ export interface GlassesLogEntry {
   at: number;
 }
 
+interface PendingAck {
+  command: string;
+  timeoutId: number;
+}
+
 export interface GlassesBle {
   status: LinkStatus;
   error: string | null;
@@ -48,6 +53,7 @@ export interface GlassesBle {
   peer: string | null;
   snapshot: GlassesSnapshot;
   log: GlassesLogEntry[];
+  pendingAcks: string[];
   pulse: boolean;
   connect: () => Promise<void>;
   disconnect: () => void;
@@ -92,6 +98,7 @@ export function useGlassesBle(): GlassesBle {
   const [peer, setPeer] = useState<string | null>(() => (!bleAtStart ? MOCK_PEER : null));
   const [snapshot, setSnapshot] = useState<GlassesSnapshot>(() => defaultSnapshot());
   const [log, setLog] = useState<GlassesLogEntry[]>([]);
+  const [pendingAcks, setPendingAcks] = useState<string[]>([]);
   const [pulse, setPulse] = useState(false);
 
   const snapshotRef = useRef(snapshot);
@@ -107,6 +114,8 @@ export function useGlassesBle(): GlassesBle {
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const logIdRef = useRef(1);
   const pulseTimerRef = useRef<number | null>(null);
+  const pendingAcksRef = useRef<PendingAck[]>([]);
+  const lastTickAtRef = useRef<number | null>(null);
   const reconnectingRef = useRef(false);
   const bootRef = useRef(false);
 
@@ -136,13 +145,60 @@ export function useGlassesBle(): GlassesBle {
     }, 2000);
   }, []);
 
+  const updatePendingAcks = useCallback(() => {
+    setPendingAcks(pendingAcksRef.current.map((pending) => pending.command));
+  }, []);
+
+  const addPendingAck = useCallback((command: string) => {
+    const pending: PendingAck = {
+      command,
+      timeoutId: window.setTimeout(() => {
+        pendingAcksRef.current = pendingAcksRef.current.filter((item) => item !== pending);
+        updatePendingAcks();
+        pushLog("SYS", `Sin confirmación del dispositivo para ${command}. Revisá RX o consultá Q.`);
+      }, 3000),
+    };
+    pendingAcksRef.current.push(pending);
+    updatePendingAcks();
+    return () => {
+      window.clearTimeout(pending.timeoutId);
+      pendingAcksRef.current = pendingAcksRef.current.filter((item) => item !== pending);
+      updatePendingAcks();
+    };
+  }, [pushLog, updatePendingAcks]);
+
+  const settlePendingAck = useCallback((command: string) => {
+    const index = pendingAcksRef.current.findIndex((pending) => pending.command === command);
+    if (index < 0) return false;
+    const [pending] = pendingAcksRef.current.splice(index, 1);
+    if (pending) window.clearTimeout(pending.timeoutId);
+    updatePendingAcks();
+    pushLog("SYS", `Confirmado por el dispositivo: ${command}`);
+    return true;
+  }, [pushLog, updatePendingAcks]);
+
+  const clearPendingAcks = useCallback(() => {
+    for (const pending of pendingAcksRef.current) window.clearTimeout(pending.timeoutId);
+    pendingAcksRef.current = [];
+    updatePendingAcks();
+  }, [updatePendingAcks]);
+
   const ingestRx = useCallback((line: string) => {
     pushLog("RX", line);
     const message = parseInbound(line);
+    if (message.type === "ack") settlePendingAck(message.subject);
+    else if (message.type === "snapshot") {
+      settlePendingAck("Q");
+      lastTickAtRef.current = Date.now();
+    } else if (message.type === "timerDone") {
+      lastTickAtRef.current = null;
+    } else if (message.type === "unknown") {
+      pushLog("SYS", `Respuesta no reconocida: ${message.raw || "(vacía)"}`);
+    }
     if (message.type === "pulse") armPulse();
     const next = reduceInbound(snapshotRef.current, message);
     if (next !== snapshotRef.current) commit(next);
-  }, [armPulse, commit, pushLog]);
+  }, [armPulse, commit, pushLog, settlePendingAck]);
 
   const clearCharacteristic = useCallback(() => {
     const tx = txRef.current;
@@ -194,6 +250,7 @@ export function useGlassesBle(): GlassesBle {
 
   const handleDisconnect = useCallback(async () => {
     clearCharacteristic();
+    clearPendingAcks();
     if (!wantRef.current || mockRef.current) {
       if (!mockRef.current) {
         setStatus("disconnected");
@@ -215,7 +272,13 @@ export function useGlassesBle(): GlassesBle {
       setPeer(device.name || "IRIX-01");
       pushLog("SYS", "Enlace recuperado.");
       pushLog("TX", "Q");
-      await enqueueWrite("Q\n");
+      const cancelPending = addPendingAck("Q");
+      try {
+        await enqueueWrite("Q\n");
+      } catch (err) {
+        cancelPending();
+        throw err;
+      }
     } catch (err) {
       wantRef.current = false;
       clearCharacteristic();
@@ -226,7 +289,7 @@ export function useGlassesBle(): GlassesBle {
     } finally {
       reconnectingRef.current = false;
     }
-  }, [clearCharacteristic, enqueueWrite, openGatt, pushLog]);
+  }, [addPendingAck, clearCharacteristic, clearPendingAcks, enqueueWrite, openGatt, pushLog]);
 
   const bindDevice = useCallback((device: BleDevice) => {
     const previous = deviceRef.current;
@@ -246,9 +309,10 @@ export function useGlassesBle(): GlassesBle {
     if (device && listener) device.removeEventListener("gattserverdisconnected", listener);
     onDisconnectRef.current = null;
     clearCharacteristic();
+    clearPendingAcks();
     if (disconnectGatt) device?.gatt?.disconnect();
     deviceRef.current = null;
-  }, [clearCharacteristic]);
+  }, [clearCharacteristic, clearPendingAcks]);
 
   const disconnect = useCallback(() => {
     wantRef.current = false;
@@ -300,7 +364,13 @@ export function useGlassesBle(): GlassesBle {
       setStatus("connected");
       pushLog("SYS", `Enlace listo con ${name}.`);
       pushLog("TX", "Q");
-      await enqueueWrite("Q\n");
+      const cancelPending = addPendingAck("Q");
+      try {
+        await enqueueWrite("Q\n");
+      } catch (err) {
+        cancelPending();
+        throw err;
+      }
     } catch (err) {
       wantRef.current = false;
       releaseDevice(true);
@@ -309,7 +379,7 @@ export function useGlassesBle(): GlassesBle {
       setError(message);
       pushLog("SYS", message);
     }
-  }, [bindDevice, enqueueWrite, openGatt, pushLog, releaseDevice]);
+  }, [addPendingAck, bindDevice, enqueueWrite, openGatt, pushLog, releaseDevice]);
 
   const applyLocal = useCallback((command: GlassesCommand, echoRx: boolean) => {
     const result = applyCommand(snapshotRef.current, command);
@@ -342,16 +412,19 @@ export function useGlassesBle(): GlassesBle {
       applyLocal(resolved, true);
       return;
     }
+    const cancelPending = addPendingAck(resolved.type === "query" ? "Q" : line);
     try {
       await enqueueWrite(frameCommand(resolved));
     } catch (err) {
+      cancelPending();
       const message = bleErrorMessage(err);
       setError(message);
       pushLog("SYS", message);
       return;
     }
+    if (resolved.type === "homeTimer") lastTickAtRef.current = Date.now();
     applyLocal(resolved, false);
-  }, [applyLocal, enqueueWrite, pushLog]);
+  }, [addPendingAck, applyLocal, enqueueWrite, pushLog]);
 
   const sendLine = useCallback(async (raw: string) => {
     const parsed = parseCommand(raw);
@@ -430,17 +503,38 @@ export function useGlassesBle(): GlassesBle {
 
   useEffect(() => {
     if (status !== "connected" || snapshot.home.phase !== "RUN") return;
+    lastTickAtRef.current = Date.now();
     const id = window.setInterval(() => {
-      const result = tickSecond(snapshotRef.current);
-      if (result.state === snapshotRef.current) return;
-      commit(result.state);
-      for (const line of result.lines) {
+      const lastTickAt = lastTickAtRef.current;
+      if (lastTickAt === null) return;
+      const now = Date.now();
+      const elapsedSeconds = Math.floor((now - lastTickAt) / 1000);
+      if (elapsedSeconds < 1) return;
+      lastTickAtRef.current = lastTickAt + elapsedSeconds * 1000;
+      let next = snapshotRef.current;
+      const lines: string[] = [];
+      for (let second = 0; second < elapsedSeconds && next.home.phase === "RUN"; second += 1) {
+        const result = tickSecond(next);
+        next = result.state;
+        lines.push(...result.lines);
+      }
+      if (next === snapshotRef.current) return;
+      commit(next);
+      for (const line of lines) {
         if (mockRef.current) pushLog("RX", line);
         else pushLog("SYS", `Predictor local: ${line}. Las gafas confirman con el mismo evento.`);
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [commit, pushLog, snapshot.home.phase, snapshot.home.remainingSec, status]);
+  }, [commit, pushLog, snapshot.home.phase, status]);
+
+  useEffect(() => {
+    if (status !== "connected" || mock || snapshot.home.phase !== "RUN") return;
+    const id = window.setInterval(() => {
+      void sendCommand({ type: "query" });
+    }, 15_000);
+    return () => window.clearInterval(id);
+  }, [mock, sendCommand, snapshot.home.phase, status]);
 
   useEffect(() => {
     return () => {
@@ -459,6 +553,7 @@ export function useGlassesBle(): GlassesBle {
     peer,
     snapshot,
     log,
+    pendingAcks,
     pulse,
     connect,
     disconnect,

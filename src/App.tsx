@@ -93,6 +93,7 @@ export default function App() {
 
       <ProtocolConsole
         log={ble.log}
+        pendingAcks={ble.pendingAcks}
         disabled={!linked}
         mock={ble.mock}
         onSend={(line) => void ble.sendLine(line)}

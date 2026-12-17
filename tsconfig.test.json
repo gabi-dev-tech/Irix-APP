@@ -15,5 +15,10 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src/protocol/glassesProtocol.ts", "src/protocol/glassesProtocol.test.ts"]
+  "include": [
+    "src/protocol/glassesProtocol.ts",
+    "src/protocol/glassesProtocol.test.ts",
+    "src/navigation/streetNavigation.ts",
+    "src/weather/openMeteo.ts"
+  ]
 }

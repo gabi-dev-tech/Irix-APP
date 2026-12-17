@@ -11,6 +11,12 @@ import {
   takeLines,
   tickSecond,
 } from "./glassesProtocol.ts";
+import { calculateNavigation } from "../navigation/streetNavigation.ts";
+import {
+  fetchOpenMeteoCurrent,
+  HEAT_ALERT_THRESHOLD_C,
+  mapOpenMeteoCurrent,
+} from "../weather/openMeteo.ts";
 
 test("street frames keep the documented shape", () => {
   const clean = serializeCommand({
@@ -162,4 +168,85 @@ test("pulse command echoes OK and EVT:PULSE without changing state", () => {
   const result = applyCommand(state, { type: "pulse" });
   assert.equal(result.state, state);
   assert.deepEqual(result.lines, ["OK|F:P", "EVT:PULSE"]);
+});
+
+test("navigation calculates eight-way headings and rejects out-of-range destinations", () => {
+  const north = calculateNavigation(
+    { latitude: -34.6037, longitude: -58.3816 },
+    { latitude: -34.5937, longitude: -58.3816 },
+  );
+  assert.equal(north.heading, 0);
+  assert.ok(north.distanceM > 1_000 && north.distanceM < 1_200);
+
+  const east = calculateNavigation(
+    { latitude: -34.6037, longitude: -58.3816 },
+    { latitude: -34.6037, longitude: -58.3716 },
+  );
+  assert.equal(east.heading, 2);
+
+  assert.throws(
+    () => calculateNavigation(
+      { latitude: -34.6037, longitude: -58.3816 },
+      { latitude: -34.4037, longitude: -58.3816 },
+    ),
+    /más de 9999 m/,
+  );
+});
+
+test("Open-Meteo current conditions map into supported street alerts", () => {
+  const rain = mapOpenMeteoCurrent({
+    temperature_2m: 21,
+    apparent_temperature: 20,
+    precipitation: 0.4,
+    weather_code: 61,
+    time: "2026-12-17T10:00",
+  });
+  assert.equal(rain.weather, 1);
+  assert.equal(rain.weatherTag, "0.4MM");
+
+  const heat = mapOpenMeteoCurrent({
+    temperature_2m: HEAT_ALERT_THRESHOLD_C,
+    apparent_temperature: HEAT_ALERT_THRESHOLD_C,
+    precipitation: 0,
+    weather_code: 0,
+    time: "2026-12-17T10:00",
+  });
+  assert.equal(heat.weather, 2);
+  assert.equal(heat.weatherTag, "32>32");
+
+  const clear = mapOpenMeteoCurrent({
+    temperature_2m: 18,
+    apparent_temperature: 17,
+    precipitation: 0,
+    weather_code: 1,
+    time: "2026-12-17T10:00",
+  });
+  assert.equal(clear.weather, 0);
+  assert.equal(clear.weatherTag, "");
+});
+
+test("Open-Meteo request uses the current location and rejects malformed data", async () => {
+  let requestedUrl = "";
+  const fetcher: typeof fetch = async (input) => {
+    requestedUrl = String(input);
+    return new Response(JSON.stringify({
+      current: {
+        temperature_2m: 21,
+        apparent_temperature: 20,
+        precipitation: 0,
+        weather_code: 1,
+        time: "2026-12-17T10:00",
+      },
+    }), { status: 200 });
+  };
+  await fetchOpenMeteoCurrent({ latitude: -34.6, longitude: -58.38 }, fetcher);
+  const request = new URL(requestedUrl);
+  assert.equal(request.searchParams.get("latitude"), "-34.6");
+  assert.equal(request.searchParams.get("longitude"), "-58.38");
+  assert.equal(request.searchParams.get("current"), "temperature_2m,apparent_temperature,precipitation,weather_code");
+
+  await assert.rejects(
+    fetchOpenMeteoCurrent({ latitude: -34.6, longitude: -58.38 }, async () => new Response("{}", { status: 200 })),
+    /condiciones actuales/,
+  );
 });

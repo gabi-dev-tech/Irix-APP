@@ -64,12 +64,12 @@ Si el navegador no expone `navigator.bluetooth`, la app entra sola al simulador 
 Con el simulador conectado:
 
 1. Elegí **Calle**, **Casa** o **Furtivo**. El selector manda `M:1`, `M:2` o `M:3`.
-2. En Calle, **Camino limpio** manda `S:0:420:0::NONE:255`. **Lluvia 18m + BUS 4m** manda la alerta y el colectivo; el cristal sigue mostrando solo la distancia.
+2. En Calle, **Camino limpio** manda `S:0:420:0::NONE:255`. **Lluvia 18m + BUS 4m** manda la alerta y el colectivo; el cristal sigue mostrando solo la distancia. La sección **GPS y navegación** puede seguir un destino ingresado como latitud/longitud; calcula rumbo y distancia directa en el dispositivo y actualiza la trama al cambiar esos valores. El alcance del protocolo limita esa distancia a 9.999 m. Los presets y controles manuales siguen disponibles.
 3. En Casa, **Iniciar** manda `H:T:FOC:25:0:RUN`. La cuenta baja en el panel y en la vista HUD. Al llegar a cero aparece `EVT:TIMER_DONE|FOC|00:00`.
 4. **+1** del agua manda `H:W:<actual>:<objetivo>`. **Botón agua** en la consola simula el aro de las gafas con `EVT:WATER_INC`.
 5. En Furtivo, **Pulso 2s** manda `F:P` y la consola muestra `OK|F:P` y `EVT:PULSE`. La alerta silenciosa es `F:A:1` / `F:A:0`. **Sincronizar batería** manda `B:<pct>`.
 6. **Preguntar Q**, o el atajo `Q` de la consola, imprime `OK|Q|...` con las 17 columnas del snapshot.
-7. La consola también acepta una línea a mano. TX/RX quedan en pantalla y en `console` como `[IRIX TX]` / `[IRIX RX]`.
+7. La consola también acepta una línea a mano. TX/RX quedan en pantalla y en `console` como `[IRIX TX]` / `[IRIX RX]`. Para comandos físicos muestra los ACK pendientes, confirma los ecos `OK|...` y avisa si llega una respuesta no reconocida o no hay confirmación en 3 s.
 
 ## IRIX-01 por Web Bluetooth
 
@@ -82,6 +82,8 @@ Con el simulador conectado:
 4. Apagá el simulador, tocá **Conectar IRIX-01** y elegí el dispositivo. Al abrir el enlace, la app manda `Q`.
 5. Si el enlace se cae, hay un reintento. Si ese reintento falla, el estado queda en error y hay que conectar de nuevo.
 6. Chrome de escritorio acepta Web Bluetooth en `localhost`. En el teléfono hace falta HTTPS.
+
+La geolocalización requiere un contexto seguro (HTTPS o `localhost`) y permiso del navegador. El cálculo de navegación se hace localmente. Para consultar el clima, activá la casilla de consentimiento: la PWA envía las coordenadas actuales a Open-Meteo; con navegación GPS activa, refresca cada 15 minutos. La alerta de lluvia tiene prioridad y la alerta térmica se activa con sensación térmica de 32 °C o más. Los presets y controles manuales siguen disponibles si se deniega el permiso o falla la consulta.
 
 El firmware debe aplicar la misma tabla que `src/protocol/glassesProtocol.ts`:
 
