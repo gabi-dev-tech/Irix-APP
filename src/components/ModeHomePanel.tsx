@@ -2,7 +2,6 @@ import { useState } from "react";
 import {
   formatClock,
   LIMITS,
-  serializeCommand,
   validateAlert,
   validateTimer,
   validateWater,
@@ -97,13 +96,8 @@ export function ModeHomePanel({ home, disabled, onTimer, onEnv, onWaterInc, onWa
   const timerFrame = (() => {
     const clock = readClock();
     if (!clock) return "H:T:…";
-    return serializeCommand({
-      type: "homeTimer",
-      timerKind: kind,
-      minutes: clock.minutes,
-      seconds: clock.seconds,
-      action: "RUN",
-    }).replace(/:RUN$/, ":<acción>");
+    const totalSeconds = clock.minutes * 60 + clock.seconds;
+    return `H:T:${kind}|${totalSeconds}|<ejecución>`;
   })();
 
   return (

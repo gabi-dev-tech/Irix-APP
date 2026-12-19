@@ -112,7 +112,7 @@ El firmware debe aplicar la misma tabla que `src/protocol/glassesProtocol.ts`:
 | `EVT:PULSE` | Arrancó el pulso |
 | `EVT:TIMER_DONE\|<FOC\|HOR>\|00:00` | El temporizador llegó a cero |
 
-Para el sketch legado, la app adapta la trama de Calle al formato `S:<rumbo>|<metros>|<clima>:<tag>|<evento>:<minutos>` y reconoce su resumen `OK|M:...` aunque no termine en salto de línea. Ese resumen no incluye rumbo ni distancia, así que `Q` no puede confirmar esos valores; la actualización del cristal debe verificarse allí.
+Para el sketch legado, la app adapta Calle a `S:<rumbo>|<metros>|<clima>:<tag>|<evento>:<minutos>` y el temporizador a `H:T:<tipo>|<segundos restantes>|<0 detenido / 1 en marcha>`. También reconoce el resumen `OK|M:...` aunque no termine en salto de línea. El resumen no incluye rumbo ni distancia ni indica si el temporizador está corriendo; esos cambios deben verificarse en el cristal.
 
 El cristal de 1 cm muestra una sola métrica: distancia en Calle (sin dibujar alertas), temporizador o aviso en Casa, y un trazo de 1 px o un pulso breve en Furtivo.
 

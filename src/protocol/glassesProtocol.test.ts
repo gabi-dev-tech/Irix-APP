@@ -55,6 +55,44 @@ test("legacy firmware receives street fields in its pipe-delimited format", () =
   assert.equal(rain, "S:2|180|1:18m|BUS:4");
 });
 
+test("legacy firmware timer commands carry remaining seconds and a run flag", () => {
+  const idle = defaultSnapshot();
+  const start = serializeForLegacyFirmware({
+    type: "homeTimer",
+    timerKind: "FOC",
+    minutes: 25,
+    seconds: 0,
+    action: "RUN",
+  }, idle);
+  assert.equal(start, "H:T:FOC|1500|1");
+
+  const running = {
+    ...idle,
+    home: { ...idle.home, phase: "RUN" as const, remainingSec: 1490 },
+  };
+  assert.equal(serializeForLegacyFirmware({
+    type: "homeTimer",
+    timerKind: "FOC",
+    minutes: 25,
+    seconds: 0,
+    action: "PAUSE",
+  }, running), "H:T:FOC|1490|0");
+  assert.equal(serializeForLegacyFirmware({
+    type: "homeTimer",
+    timerKind: "HOR",
+    minutes: 5,
+    seconds: 30,
+    action: "RESET",
+  }, running), "H:T:HOR|330|0");
+  assert.equal(serializeForLegacyFirmware({
+    type: "homeTimer",
+    timerKind: "FOC",
+    minutes: 25,
+    seconds: 0,
+    action: "SUB",
+  }, running), "H:T:FOC|1430|1");
+});
+
 test("mode, home, stealth and battery commands", () => {
   assert.equal(serializeCommand({ type: "mode", mode: 1 }), "M:1");
   assert.equal(serializeCommand({ type: "mode", mode: 2 }), "M:2");
@@ -186,6 +224,7 @@ test("legacy firmware snapshots update reported fields without replacing local s
   const after = reduceInbound(before, message);
   assert.equal(after.mode, 2);
   assert.equal(after.batteryPct, 85);
+  assert.equal(after.home.remainingSec, 1500);
   assert.equal(after.home.waterCurrent, 4);
   assert.equal(after.street, before.street);
   assert.equal(parseInbound("OK|M:2|B:999|T:1500|W:4/8").type, "unknown");

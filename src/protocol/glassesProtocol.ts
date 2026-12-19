@@ -343,10 +343,37 @@ export function serializeCommand(command: GlassesCommand): string {
   }
 }
 
-export function serializeForLegacyFirmware(command: GlassesCommand): string {
-  if (command.type !== "street") return serializeCommand(command);
-  const street = assertStreet(command.state);
-  return `S:${street.heading}|${street.distanceM}|${street.weather}:${street.weatherTag}|${street.event}:${street.eventMin}`;
+export function serializeForLegacyFirmware(
+  command: GlassesCommand,
+  snapshot: GlassesSnapshot = defaultSnapshot(),
+): string {
+  const line = serializeCommand(command);
+  if (command.type === "street") {
+    const street = assertStreet(command.state);
+    return `S:${street.heading}|${street.distanceM}|${street.weather}:${street.weatherTag}|${street.event}:${street.eventMin}`;
+  }
+  if (command.type !== "homeTimer") return line;
+
+  const setpoint = command.minutes * 60 + command.seconds;
+  const sameSetpoint = command.timerKind === snapshot.home.timerKind
+    && command.minutes === snapshot.home.timerMin
+    && command.seconds === snapshot.home.timerSec;
+  let seconds = setpoint;
+  let running = false;
+
+  if (command.action === "RUN") {
+    seconds = sameSetpoint && snapshot.home.phase !== "IDLE"
+      ? snapshot.home.remainingSec
+      : setpoint;
+    running = seconds > 0;
+  } else if (command.action === "PAUSE") {
+    seconds = snapshot.home.remainingSec;
+  } else if (command.action === "SUB") {
+    seconds = Math.max(0, snapshot.home.remainingSec - 60);
+    running = snapshot.home.phase === "RUN" && seconds > 0;
+  }
+
+  return `H:T:${command.timerKind}|${seconds}|${running ? 1 : 0}`;
 }
 
 export function withNewline(line: string): string {
@@ -597,6 +624,7 @@ export function reduceInbound(state: GlassesSnapshot, message: InboundMessage): 
         batteryPct: message.batteryPct,
         home: {
           ...state.home,
+          remainingSec: message.timerSeconds,
           waterCurrent: message.waterCurrent,
           waterGoal: message.waterGoal,
         },

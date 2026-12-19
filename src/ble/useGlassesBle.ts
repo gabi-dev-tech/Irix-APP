@@ -117,6 +117,7 @@ export function useGlassesBle(): GlassesBle {
   const logIdRef = useRef(1);
   const pulseTimerRef = useRef<number | null>(null);
   const pendingAcksRef = useRef<PendingAck[]>([]);
+  const legacyTimerExpectedRef = useRef(new Map<string, number>());
   const lastTickAtRef = useRef<number | null>(null);
   const reconnectingRef = useRef(false);
   const bootRef = useRef(false);
@@ -156,6 +157,7 @@ export function useGlassesBle(): GlassesBle {
       command,
       timeoutId: window.setTimeout(() => {
         pendingAcksRef.current = pendingAcksRef.current.filter((item) => item !== pending);
+        legacyTimerExpectedRef.current.delete(command);
         updatePendingAcks();
         pushLog("SYS", `Sin confirmación del dispositivo para ${command}. Revisá RX o consultá Q.`);
       }, 3000),
@@ -169,19 +171,21 @@ export function useGlassesBle(): GlassesBle {
     };
   }, [pushLog, updatePendingAcks]);
 
-  const settlePendingAck = useCallback((command: string) => {
+  const settlePendingAck = useCallback((command: string, notice?: string) => {
     const index = pendingAcksRef.current.findIndex((pending) => pending.command === command);
     if (index < 0) return false;
     const [pending] = pendingAcksRef.current.splice(index, 1);
     if (pending) window.clearTimeout(pending.timeoutId);
+    legacyTimerExpectedRef.current.delete(command);
     updatePendingAcks();
-    pushLog("SYS", `Confirmado por el dispositivo: ${command}`);
+    pushLog("SYS", notice ?? `Confirmado por el dispositivo: ${command}`);
     return true;
   }, [pushLog, updatePendingAcks]);
 
   const clearPendingAcks = useCallback(() => {
     for (const pending of pendingAcksRef.current) window.clearTimeout(pending.timeoutId);
     pendingAcksRef.current = [];
+    legacyTimerExpectedRef.current.clear();
     updatePendingAcks();
   }, [updatePendingAcks]);
 
@@ -189,6 +193,7 @@ export function useGlassesBle(): GlassesBle {
     pushLog("RX", line);
     const message = parseInbound(line);
     let duplicateLegacyModeEvent = false;
+    let acknowledgedLegacyTimer: string | null = null;
     if (message.type === "ack") settlePendingAck(message.subject);
     else if (message.type === "snapshot") {
       settlePendingAck("Q");
@@ -197,8 +202,19 @@ export function useGlassesBle(): GlassesBle {
     } else if (message.type === "legacySnapshot") {
       settlePendingAck("Q");
       settlePendingAck(`M:${message.mode}`);
+      lastTickAtRef.current = Date.now();
+      const timerAck = pendingAcksRef.current.find(
+        (pending) => legacyTimerExpectedRef.current.get(pending.command) === message.timerSeconds,
+      );
+      if (timerAck) {
+        acknowledgedLegacyTimer = timerAck.command;
+        settlePendingAck(
+          timerAck.command,
+          `El firmware devolvió ${message.timerSeconds}s; no informa si el temporizador está corriendo. Verificá el cristal.`,
+        );
+      }
       legacyModeSyncRef.current = { mode: message.mode, at: Date.now() };
-      pushLog("SYS", "El estado del firmware no incluye rumbo ni distancia de Calle.");
+      pushLog("SYS", "El resumen legado no incluye el estado RUN/PAUSE ni rumbo/distancia de Calle.");
     } else if (message.type === "timerDone") {
       lastTickAtRef.current = null;
     } else if (message.type === "unknown") {
@@ -214,9 +230,12 @@ export function useGlassesBle(): GlassesBle {
       legacyModeSyncRef.current = null;
     }
     if (message.type === "pulse") armPulse();
+    const stateMessage = message.type === "legacySnapshot" && acknowledgedLegacyTimer !== null
+      ? { ...message, timerSeconds: snapshotRef.current.home.remainingSec }
+      : message;
     const next = duplicateLegacyModeEvent
       ? snapshotRef.current
-      : reduceInbound(snapshotRef.current, message);
+      : reduceInbound(snapshotRef.current, stateMessage);
     if (next !== snapshotRef.current) commit(next);
   }, [armPulse, commit, pushLog, settlePendingAck]);
 
@@ -444,15 +463,23 @@ export function useGlassesBle(): GlassesBle {
       applyLocal(resolved, true);
       return true;
     }
-    const wireLine = serializeForLegacyFirmware(resolved);
+    const stateBeforeSend = snapshotRef.current;
+    const expectedLegacyTimerSeconds = resolved.type === "homeTimer"
+      ? applyCommand(stateBeforeSend, resolved).state.home.remainingSec
+      : null;
+    const wireLine = serializeForLegacyFirmware(resolved, stateBeforeSend);
     pushLog("TX", wireLine);
     const cancelPending = resolved.type === "street"
       ? () => undefined
       : addPendingAck(resolved.type === "query" ? "Q" : line);
+    if (expectedLegacyTimerSeconds !== null) {
+      legacyTimerExpectedRef.current.set(line, expectedLegacyTimerSeconds);
+    }
     try {
       await enqueueWrite(wireLine);
     } catch (err) {
       cancelPending();
+      legacyTimerExpectedRef.current.delete(line);
       const message = bleErrorMessage(err);
       setError(message);
       pushLog("SYS", message);
