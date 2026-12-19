@@ -8,10 +8,12 @@ import {
   parseInbound,
   reduceInbound,
   serializeCommand,
+  serializeForLegacyFirmware,
   takeLines,
+  takeNotificationFrames,
   tickSecond,
 } from "./glassesProtocol.ts";
-import { calculateNavigation } from "../navigation/streetNavigation.ts";
+import { calculateNavigation, parseCoordinates } from "../navigation/streetNavigation.ts";
 import {
   fetchOpenMeteoCurrent,
   HEAT_ALERT_THRESHOLD_C,
@@ -37,6 +39,20 @@ test("street frames keep the documented shape", () => {
   });
   assert.equal(thermal, "S:6:95:2:32>19:CAL:12");
   assert.equal(parseCommand(thermal).ok, true);
+});
+
+test("legacy firmware receives street fields in its pipe-delimited format", () => {
+  const clean = serializeForLegacyFirmware({
+    type: "street",
+    state: { heading: 2, distanceM: 640, weather: 0, weatherTag: "", event: "NONE", eventMin: 255 },
+  });
+  assert.equal(clean, "S:2|640|0:|NONE:255");
+
+  const rain = serializeForLegacyFirmware({
+    type: "street",
+    state: { heading: 2, distanceM: 180, weather: 1, weatherTag: "18m", event: "BUS", eventMin: 4 },
+  });
+  assert.equal(rain, "S:2|180|1:18m|BUS:4");
 });
 
 test("mode, home, stealth and battery commands", () => {
@@ -154,6 +170,27 @@ test("events cycle mode, increment water and ignore a bare ack", () => {
   assert.equal(parseInbound("OK|F:P").type, "ack");
 });
 
+test("legacy firmware snapshots update reported fields without replacing local street data", () => {
+  const message = parseInbound("OK|M:2|B:85|T:1500|W:4/8");
+  assert.deepEqual(message, {
+    type: "legacySnapshot",
+    mode: 2,
+    batteryPct: 85,
+    timerSeconds: 1500,
+    waterCurrent: 4,
+    waterGoal: 8,
+    raw: "OK|M:2|B:85|T:1500|W:4/8",
+  });
+
+  const before = defaultSnapshot();
+  const after = reduceInbound(before, message);
+  assert.equal(after.mode, 2);
+  assert.equal(after.batteryPct, 85);
+  assert.equal(after.home.waterCurrent, 4);
+  assert.equal(after.street, before.street);
+  assert.equal(parseInbound("OK|M:2|B:999|T:1500|W:4/8").type, "unknown");
+});
+
 test("BLE buffers split frames on newlines", () => {
   const first = takeLines("OK|M:1\nEV");
   assert.deepEqual(first.lines, ["OK|M:1"]);
@@ -161,6 +198,20 @@ test("BLE buffers split frames on newlines", () => {
   const second = takeLines(`${first.rest}T:PULSE\r\n`);
   assert.deepEqual(second.lines, ["EVT:PULSE"]);
   assert.equal(second.rest, "");
+});
+
+test("legacy BLE notifications are buffered and split without newline delimiters", () => {
+  const first = takeNotificationFrames("OK|M:2|B:85|T:1500|W:4");
+  assert.deepEqual(first.lines, []);
+  assert.equal(first.rest, "OK|M:2|B:85|T:1500|W:4");
+
+  const second = takeNotificationFrames(`${first.rest}/8EVT:MODE_NEXT`);
+  assert.deepEqual(second.lines, ["OK|M:2|B:85|T:1500|W:4/8"]);
+  assert.equal(second.rest, "EVT:MODE_NEXT");
+
+  const flushed = takeNotificationFrames(second.rest, true);
+  assert.deepEqual(flushed.lines, ["EVT:MODE_NEXT"]);
+  assert.equal(flushed.rest, "");
 });
 
 test("pulse command echoes OK and EVT:PULSE without changing state", () => {
@@ -183,6 +234,12 @@ test("navigation calculates eight-way headings and rejects out-of-range destinat
     { latitude: -34.6037, longitude: -58.3716 },
   );
   assert.equal(east.heading, 2);
+  assert.deepEqual(parseCoordinates("-34,6037", "-58,3816"), {
+    latitude: -34.6037,
+    longitude: -58.3816,
+  });
+  assert.throws(() => parseCoordinates("", "-58.3816"), /latitud entre -90 y 90/);
+  assert.throws(() => parseCoordinates("91", "0"), /latitud entre -90 y 90/);
 
   assert.throws(
     () => calculateNavigation(

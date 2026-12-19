@@ -64,7 +64,7 @@ Si el navegador no expone `navigator.bluetooth`, la app entra sola al simulador 
 Con el simulador conectado:
 
 1. Elegí **Calle**, **Casa** o **Furtivo**. El selector manda `M:1`, `M:2` o `M:3`.
-2. En Calle, **Camino limpio** manda `S:0:420:0::NONE:255`. **Lluvia 18m + BUS 4m** manda la alerta y el colectivo; el cristal sigue mostrando solo la distancia. La sección **GPS y navegación** puede seguir un destino ingresado como latitud/longitud; calcula rumbo y distancia directa en el dispositivo y actualiza la trama al cambiar esos valores. El alcance del protocolo limita esa distancia a 9.999 m. Los presets y controles manuales siguen disponibles.
+2. En Calle, **Camino limpio** manda `S:0:420:0::NONE:255`. **Lluvia 18m + BUS 4m** manda la alerta y el colectivo; el cristal sigue mostrando solo la distancia. En **GPS y navegación**, ingresá la latitud y longitud del destino; el origen puede venir de la ubicación actual del teléfono o ingresarse manualmente para probar sin GPS. La app calcula rumbo y distancia directa (no una ruta por calles) y actualiza la trama al cambiar esos valores. El alcance del protocolo limita esa distancia a 9.999 m. Los presets y controles manuales siguen disponibles.
 3. En Casa, **Iniciar** manda `H:T:FOC:25:0:RUN`. La cuenta baja en el panel y en la vista HUD. Al llegar a cero aparece `EVT:TIMER_DONE|FOC|00:00`.
 4. **+1** del agua manda `H:W:<actual>:<objetivo>`. **Botón agua** en la consola simula el aro de las gafas con `EVT:WATER_INC`.
 5. En Furtivo, **Pulso 2s** manda `F:P` y la consola muestra `OK|F:P` y `EVT:PULSE`. La alerta silenciosa es `F:A:1` / `F:A:0`. **Sincronizar batería** manda `B:<pct>`.
@@ -83,7 +83,11 @@ Con el simulador conectado:
 5. Si el enlace se cae, hay un reintento. Si ese reintento falla, el estado queda en error y hay que conectar de nuevo.
 6. Chrome de escritorio acepta Web Bluetooth en `localhost`. En el teléfono hace falta HTTPS.
 
-La geolocalización requiere un contexto seguro (HTTPS o `localhost`) y permiso del navegador. El cálculo de navegación se hace localmente. Para consultar el clima, activá la casilla de consentimiento: la PWA envía las coordenadas actuales a Open-Meteo; con navegación GPS activa, refresca cada 15 minutos. La alerta de lluvia tiene prioridad y la alerta térmica se activa con sensación térmica de 32 °C o más. Los presets y controles manuales siguen disponibles si se deniega el permiso o falla la consulta.
+La geolocalización requiere un contexto seguro (HTTPS o `localhost`) y permiso del navegador. La app usa la ubicación disponible del dispositivo (GPS o proveedor de ubicación del sistema), informa el estado, la precisión y la hora del último punto. Tras un timeout mantiene la búsqueda activa; podés reintentar o cambiar a **Origen manual**. En esa opción ingresá origen y destino, y elegí **Calcular y enviar desde origen manual** para probar el cálculo y la trama sin depender del GPS.
+
+Al usar GPS o el origen manual, observá **Estado de envío** y la consola: `BLE escribió S:...` significa que el navegador completó la escritura, no que el cristal haya actualizado. Con el sketch legado, la respuesta `RX OK|M:...` solo devuelve modo, batería y algunos datos de Casa; no incluye rumbo ni distancia. La vista HUD de la app es una previsualización local, así que verificá la navegación en el cristal.
+
+El cálculo de navegación se hace localmente. Para consultar el clima, activá la casilla de consentimiento: la PWA envía las coordenadas actuales a Open-Meteo; con navegación GPS activa, refresca cada 15 minutos. La alerta de lluvia tiene prioridad y la alerta térmica se activa con sensación térmica de 32 °C o más. Los presets y controles manuales siguen disponibles si se deniega el permiso o falla la consulta.
 
 El firmware debe aplicar la misma tabla que `src/protocol/glassesProtocol.ts`:
 
@@ -107,6 +111,8 @@ El firmware debe aplicar la misma tabla que `src/protocol/glassesProtocol.ts`:
 | `EVT:WATER_INC` | El aro sumó uno al agua |
 | `EVT:PULSE` | Arrancó el pulso |
 | `EVT:TIMER_DONE\|<FOC\|HOR>\|00:00` | El temporizador llegó a cero |
+
+Para el sketch legado, la app adapta la trama de Calle al formato `S:<rumbo>|<metros>|<clima>:<tag>|<evento>:<minutos>` y reconoce su resumen `OK|M:...` aunque no termine en salto de línea. Ese resumen no incluye rumbo ni distancia, así que `Q` no puede confirmar esos valores; la actualización del cristal debe verificarse allí.
 
 El cristal de 1 cm muestra una sola métrica: distancia en Calle (sin dibujar alertas), temporizador o aviso en Casa, y un trazo de 1 px o un pulso breve en Furtivo.
 

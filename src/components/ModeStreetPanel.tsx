@@ -2,14 +2,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   HEADING_SHORT,
   LIMITS,
-  serializeCommand,
+  serializeForLegacyFirmware,
   validateStreet,
   type HeadingIndex,
   type StreetEventKind,
   type StreetState,
   type WeatherKind,
 } from "../protocol/glassesProtocol.ts";
-import { navigationStreetState, type Coordinates } from "../navigation/streetNavigation.ts";
+import {
+  navigationStreetState,
+  parseCoordinates,
+  type Coordinates,
+} from "../navigation/streetNavigation.ts";
 import { fetchOpenMeteoCurrent, type OpenMeteoUpdate } from "../weather/openMeteo.ts";
 
 const HEADINGS = [0, 1, 2, 3, 4, 5, 6, 7] as const;
@@ -40,22 +44,26 @@ function getCurrentCoordinates(): Promise<Coordinates> {
         longitude: result.coords.longitude,
       }),
       (error) => reject(new Error(error.code === error.PERMISSION_DENIED
-        ? "Permiso de ubicación denegado."
+        ? "El permiso de ubicación fue denegado. Habilitalo en los ajustes del navegador."
         : error.code === error.POSITION_UNAVAILABLE
-          ? "El dispositivo no pudo obtener una ubicación."
-          : "Se agotó el tiempo de espera del GPS.")),
-      { enableHighAccuracy: true, maximumAge: 2_000, timeout: 15_000 },
+          ? "El dispositivo no pudo determinar la ubicación. Revisá que los servicios de ubicación estén activos."
+          : "La ubicación tardó demasiado. Probá nuevamente o ingresá el origen manualmente.")),
+      { enableHighAccuracy: false, maximumAge: 15_000, timeout: 30_000 },
     );
   });
 }
 
+type OriginMode = "device" | "manual";
+type LocationStatus = "idle" | "searching" | "active" | "timeout" | "unavailable" | "denied";
+
 interface ModeStreetPanelProps {
   street: StreetState;
   disabled: boolean;
-  onSubmit: (street: StreetState) => void;
+  mock: boolean;
+  onSubmit: (street: StreetState) => Promise<boolean>;
 }
 
-export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelProps) {
+export function ModeStreetPanel({ street, disabled, mock, onSubmit }: ModeStreetPanelProps) {
   const [draft, setDraft] = useState(street);
   const [distance, setDistance] = useState(String(street.distanceM));
   const [tag, setTag] = useState(street.weatherTag);
@@ -64,17 +72,25 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
   const [destinationLat, setDestinationLat] = useState("");
   const [destinationLon, setDestinationLon] = useState("");
   const [destination, setDestination] = useState<Coordinates | null>(null);
+  const [originMode, setOriginMode] = useState<OriginMode>("device");
+  const [originLat, setOriginLat] = useState("");
+  const [originLon, setOriginLon] = useState("");
   const [tracking, setTracking] = useState(false);
   const [position, setPosition] = useState<Coordinates | null>(null);
   const [accuracy, setAccuracy] = useState<number | null>(null);
+  const [positionAt, setPositionAt] = useState<number | null>(null);
+  const [locationStatus, setLocationStatus] = useState<LocationStatus>("idle");
   const [gpsIssue, setGpsIssue] = useState<string | null>(null);
   const [navigationReadout, setNavigationReadout] = useState<string | null>(null);
+  const [transmissionStatus, setTransmissionStatus] = useState<string | null>(null);
+  const [gpsRetry, setGpsRetry] = useState(0);
   const [weatherConsent, setWeatherConsent] = useState(false);
   const [weatherLoading, setWeatherLoading] = useState(false);
   const [weatherIssue, setWeatherIssue] = useState<string | null>(null);
   const [weatherUpdate, setWeatherUpdate] = useState<OpenMeteoUpdate | null>(null);
   const hasPosition = position !== null;
   const lastAutoSentRef = useRef({ key: "", at: 0 });
+  const navigationSendInFlightRef = useRef(false);
   const streetRef = useRef(street);
   const onSubmitRef = useRef(onSubmit);
   const positionRef = useRef<Coordinates | null>(null);
@@ -96,7 +112,8 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
         weather: update.weather,
         weatherTag: update.weatherTag,
       };
-      onSubmitRef.current(next);
+      const sent = await onSubmitRef.current(next);
+      if (!sent) setWeatherIssue("Clima recibido, pero no se pudo enviar la actualización por BLE.");
     } catch (error) {
       const message = error instanceof Error ? error.message : "No se pudo consultar Open-Meteo.";
       setWeatherIssue(message);
@@ -105,8 +122,37 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
     }
   }, [weatherConsent]);
 
+  const sendNavigation = useCallback(async (next: StreetState): Promise<boolean> => {
+    const problem = validateStreet(next);
+    if (problem) {
+      setGpsIssue(problem);
+      setTransmissionStatus(null);
+      return false;
+    }
+
+    setDraft(next);
+    setDistance(String(next.distanceM));
+    setTag(next.weatherTag);
+    const line = serializeForLegacyFirmware({ type: "street", state: next });
+    setTransmissionStatus(`Enviando ${line}…`);
+    try {
+      const sent = await onSubmitRef.current(next);
+      setTransmissionStatus(sent
+        ? mock
+          ? `Simulador actualizado con ${line}; no se transmitió por BLE.`
+          : `BLE escribió ${line}; el estado del firmware no incluye rumbo ni distancia para confirmar el valor.`
+        : `No se pudo escribir ${line} por BLE. Revisá la conexión y la Consola.`);
+      return sent;
+    } catch (error) {
+      setTransmissionStatus(error instanceof Error
+        ? `Error al enviar por BLE: ${error.message}`
+        : "Error al enviar la trama por BLE. Revisá la Consola.");
+      return false;
+    }
+  }, [mock]);
+
   useEffect(() => {
-    if (!tracking || !destination) return;
+    if (!tracking || originMode !== "device" || !destination) return;
 
     const watchId = navigator.geolocation.watchPosition(
       (result) => {
@@ -117,16 +163,26 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
         positionRef.current = current;
         setPosition(current);
         setAccuracy(result.coords.accuracy);
+        setPositionAt(result.timestamp);
+        setLocationStatus("active");
         setGpsIssue(null);
         try {
           const next = navigationStreetState(current, destination, streetRef.current);
           const key = `${next.heading}:${next.distanceM}:${next.weather}:${next.weatherTag}:${next.event}:${next.eventMin}`;
           const now = Date.now();
           setNavigationReadout(`${next.distanceM} m · rumbo ${HEADING_SHORT[next.heading]}`);
-          if ((key !== lastAutoSentRef.current.key || now - lastAutoSentRef.current.at >= 5000)
-            && now - lastAutoSentRef.current.at >= 1500) {
+          if (key !== lastAutoSentRef.current.key
+            && now - lastAutoSentRef.current.at >= 1500
+            && !navigationSendInFlightRef.current) {
             lastAutoSentRef.current = { key, at: now };
-            onSubmitRef.current(next);
+            navigationSendInFlightRef.current = true;
+            void sendNavigation(next).then((sent) => {
+              if (!sent && lastAutoSentRef.current.key === key) {
+                lastAutoSentRef.current = { key: "", at: 0 };
+              }
+            }).finally(() => {
+              navigationSendInFlightRef.current = false;
+            });
           }
         } catch (error) {
           setGpsIssue(error instanceof Error ? error.message : "No se pudo calcular la navegación.");
@@ -134,19 +190,25 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
         }
       },
       (error) => {
-        const message = error.code === error.PERMISSION_DENIED
-          ? "Permiso de ubicación denegado. Habilitalo en el navegador para usar GPS."
+        const status = error.code === error.PERMISSION_DENIED
+          ? "denied"
           : error.code === error.POSITION_UNAVAILABLE
-            ? "El dispositivo no pudo obtener una ubicación."
-            : "Se agotó el tiempo de espera del GPS. Buscando de nuevo…";
-        setGpsIssue(message);
-        if (error.code === error.PERMISSION_DENIED) setTracking(false);
+            ? "unavailable"
+            : "timeout";
+        const message = status === "denied"
+          ? "El permiso de ubicación fue denegado. Habilitalo en los ajustes del navegador y reintentá."
+          : status === "unavailable"
+            ? "El dispositivo no pudo determinar la ubicación. Revisá los servicios de ubicación o usá origen manual."
+            : "La ubicación tardó más de 30 s. La búsqueda sigue activa; reintentá o usá origen manual.";
+        setLocationStatus(status);
+        setGpsIssue(`${message} (error de geolocalización ${error.code})`);
+        if (status === "denied") setTracking(false);
       },
-      { enableHighAccuracy: true, maximumAge: 2_000, timeout: 15_000 },
+      { enableHighAccuracy: false, maximumAge: 15_000, timeout: 30_000 },
     );
 
     return () => navigator.geolocation.clearWatch(watchId);
-  }, [destination, tracking]);
+  }, [destination, gpsRetry, originMode, sendNavigation, tracking]);
 
   useEffect(() => {
     const current = positionRef.current;
@@ -182,13 +244,13 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
     setTag(next.weatherTag);
     const problem = validateStreet(next);
     setIssue(problem);
-    if (!problem) onSubmit(next);
+    if (!problem) void onSubmit(next);
   }
 
   const view = merged();
   let frame = "";
   try {
-    frame = serializeCommand({ type: "street", state: view });
+    frame = serializeForLegacyFirmware({ type: "street", state: view });
   } catch (err) {
     frame = err instanceof Error ? err.message : "Trama inválida";
   }
@@ -204,9 +266,59 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
       <div className="block">
         <p className="label">GPS y navegación</p>
         <p className="panel-lead">
-          La ubicación y el cálculo de rumbo/distancia se procesan en este dispositivo.
-          La distancia es directa, no una ruta por calles.
+          Ingresá las coordenadas del destino. Elegí el origen GPS del teléfono o
+          ingresalo manualmente para probar sin señal. Se calcula distancia directa,
+          no una ruta por calles.
         </p>
+        <div className="seg" role="group" aria-label="Origen de navegación">
+          <button
+            type="button"
+            aria-pressed={originMode === "device"}
+            onClick={() => {
+              setOriginMode("device");
+              setLocationStatus("idle");
+              setGpsIssue(null);
+            }}
+          >
+            GPS del teléfono
+          </button>
+          <button
+            type="button"
+            aria-pressed={originMode === "manual"}
+            onClick={() => {
+              setOriginMode("manual");
+              setTracking(false);
+              setLocationStatus("idle");
+              setGpsIssue(null);
+              positionRef.current = null;
+              setPosition(null);
+            }}
+          >
+            Origen manual
+          </button>
+        </div>
+        {originMode === "manual" ? (
+          <div className="field-row">
+            <label className="field">
+              <span>Latitud del origen</span>
+              <input
+                inputMode="decimal"
+                value={originLat}
+                placeholder="-34.6037"
+                onChange={(event) => setOriginLat(event.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>Longitud del origen</span>
+              <input
+                inputMode="decimal"
+                value={originLon}
+                placeholder="-58.3816"
+                onChange={(event) => setOriginLon(event.target.value)}
+              />
+            </label>
+          </div>
+        ) : null}
         <div className="field-row">
           <label className="field">
             <span>Latitud del destino</span>
@@ -230,16 +342,54 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
         <button
           type="button"
           className="btn"
-          onClick={startNavigation}
+          onClick={originMode === "device" ? startNavigation : calculateManualNavigation}
         >
-          {tracking ? "Actualizar destino y seguir" : "Iniciar navegación GPS"}
+          {originMode === "manual"
+            ? "Calcular y enviar desde origen manual"
+            : tracking
+              ? "Actualizar destino y seguir"
+              : "Iniciar GPS hacia el destino"}
         </button>
-        {tracking ? (
-          <button type="button" className="btn" onClick={() => setTracking(false)}>
+        {originMode === "device" && tracking ? (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setGpsIssue(null);
+              setLocationStatus("searching");
+              setGpsRetry((retry) => retry + 1);
+            }}
+          >
+            Reintentar ubicación
+          </button>
+        ) : null}
+        {originMode === "device" && tracking ? (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setTracking(false);
+              setLocationStatus("idle");
+            }}
+          >
             Detener GPS
           </button>
         ) : null}
-        {position ? (
+        {originMode === "device" && locationStatus !== "idle" ? (
+          <p className="panel-lead" role="status">
+            Estado: {locationStatus === "searching"
+              ? "buscando ubicación del dispositivo…"
+              : locationStatus === "active"
+                ? "ubicación recibida"
+                : locationStatus === "timeout"
+                  ? "sin respuesta a tiempo"
+                  : locationStatus === "unavailable"
+                    ? "ubicación no disponible"
+                    : "permiso denegado"}
+            {positionAt !== null ? ` · última posición ${new Date(positionAt).toLocaleTimeString()}` : ""}
+          </p>
+        ) : null}
+        {originMode === "device" && position ? (
           <p className="panel-lead">
             Ubicación: {position.latitude.toFixed(5)}, {position.longitude.toFixed(5)}
             {accuracy !== null ? ` · precisión ±${Math.round(accuracy)} m` : ""}
@@ -247,6 +397,7 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
         ) : null}
         {navigationReadout ? <p className="frame">{navigationReadout}</p> : null}
         {gpsIssue ? <p className="banner banner-error" role="status">{gpsIssue}</p> : null}
+        {transmissionStatus ? <p className="banner" role="status">{transmissionStatus}</p> : null}
       </div>
 
       <div className="block">
@@ -396,13 +547,11 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
   }
 
   function startNavigation() {
-    const latitude = Number(destinationLat);
-    const longitude = Number(destinationLon);
-    const nextDestination = { latitude, longitude };
-    if (!destinationLat.trim() || !destinationLon.trim()
-      || !Number.isFinite(latitude) || !Number.isFinite(longitude)
-      || latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
-      setGpsIssue("Ingresá una latitud entre -90 y 90 y una longitud entre -180 y 180.");
+    let nextDestination: Coordinates;
+    try {
+      nextDestination = parseCoordinates(destinationLat, destinationLon);
+    } catch (error) {
+      setGpsIssue(error instanceof Error ? error.message : "El destino no es válido.");
       return;
     }
     if (!navigator.geolocation) {
@@ -416,7 +565,24 @@ export function ModeStreetPanel({ street, disabled, onSubmit }: ModeStreetPanelP
     lastAutoSentRef.current = { key: "", at: 0 };
     setDestination(nextDestination);
     setGpsIssue(null);
+    setTransmissionStatus(null);
+    setLocationStatus("searching");
     setTracking(true);
+  }
+
+  function calculateManualNavigation() {
+    try {
+      const nextDestination = parseCoordinates(destinationLat, destinationLon);
+      const origin = parseCoordinates(originLat, originLon);
+      const next = navigationStreetState(origin, nextDestination, streetRef.current);
+      setDestination(nextDestination);
+      setNavigationReadout(`${next.distanceM} m · rumbo ${HEADING_SHORT[next.heading]}`);
+      setGpsIssue(null);
+      lastAutoSentRef.current = { key: "", at: 0 };
+      void sendNavigation(next);
+    } catch (error) {
+      setGpsIssue(error instanceof Error ? error.message : "No se pudo calcular la navegación.");
+    }
   }
 
   async function refreshWeather() {

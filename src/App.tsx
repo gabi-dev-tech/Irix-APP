@@ -50,7 +50,8 @@ export default function App() {
             <ModeStreetPanel
               street={ble.snapshot.street}
               disabled={!linked}
-              onSubmit={(street) => void ble.sendCommand({ type: "street", state: street })}
+              mock={ble.mock}
+              onSubmit={(street) => ble.sendCommand({ type: "street", state: street })}
             />
           ) : null}
           {ble.snapshot.mode === MODE_HOME ? (

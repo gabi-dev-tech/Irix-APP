@@ -132,6 +132,15 @@ export interface ApplyResult {
 export type InboundMessage =
   | { type: "ack"; subject: string; raw: string }
   | { type: "snapshot"; snapshot: GlassesSnapshot; raw: string }
+  | {
+    type: "legacySnapshot";
+    mode: OperatingMode;
+    batteryPct: number;
+    timerSeconds: number;
+    waterCurrent: number;
+    waterGoal: number;
+    raw: string;
+  }
   | { type: "modeNext"; raw: string }
   | { type: "waterInc"; raw: string }
   | { type: "pulse"; raw: string }
@@ -332,6 +341,12 @@ export function serializeCommand(command: GlassesCommand): string {
       return neverCommand;
     }
   }
+}
+
+export function serializeForLegacyFirmware(command: GlassesCommand): string {
+  if (command.type !== "street") return serializeCommand(command);
+  const street = assertStreet(command.state);
+  return `S:${street.heading}|${street.distanceM}|${street.weather}:${street.weatherTag}|${street.event}:${street.eventMin}`;
 }
 
 export function withNewline(line: string): string {
@@ -544,6 +559,29 @@ export function parseInbound(input: string): InboundMessage {
     if (!snapshot) return { type: "unknown", raw };
     return { type: "snapshot", snapshot, raw };
   }
+  const legacySnapshot = /^OK\|M:([123])\|B:(\d{1,3})\|T:(\d{1,5})\|W:(\d{1,2})\/(\d{1,2})$/.exec(raw);
+  if (legacySnapshot) {
+    const mode = Number(legacySnapshot[1]);
+    const batteryPct = Number(legacySnapshot[2]);
+    const timerSeconds = Number(legacySnapshot[3]);
+    const waterCurrent = Number(legacySnapshot[4]);
+    const waterGoal = Number(legacySnapshot[5]);
+    if (!isOperatingMode(mode)
+      || validateBattery(batteryPct)
+      || timerSeconds > LIMITS.timerMinute.max * 60 + LIMITS.timerSecond.max
+      || validateWater(waterCurrent, waterGoal)) {
+      return { type: "unknown", raw };
+    }
+    return {
+      type: "legacySnapshot",
+      mode,
+      batteryPct,
+      timerSeconds,
+      waterCurrent,
+      waterGoal,
+      raw,
+    };
+  }
   if (raw.startsWith("OK|")) return { type: "ack", subject: raw.slice(3), raw };
   return { type: "unknown", raw };
 }
@@ -552,6 +590,17 @@ export function reduceInbound(state: GlassesSnapshot, message: InboundMessage): 
   switch (message.type) {
     case "snapshot":
       return message.snapshot;
+    case "legacySnapshot":
+      return {
+        ...state,
+        mode: message.mode,
+        batteryPct: message.batteryPct,
+        home: {
+          ...state.home,
+          waterCurrent: message.waterCurrent,
+          waterGoal: message.waterGoal,
+        },
+      };
     case "modeNext":
       return { ...state, mode: nextMode(state.mode) };
     case "waterInc": {
@@ -681,6 +730,55 @@ export function takeLines(buffer: string): FrameSplit {
     if (line.endsWith("\r")) line = line.slice(0, -1);
     if (line.length > 0) lines.push(line);
     index = rest.indexOf("\n");
+  }
+  return { lines, rest };
+}
+
+const LEGACY_FRAME_PREFIXES = [
+  "OK|M:",
+  "EVT:MODE_NEXT",
+  "EVT:WATER_INC",
+  "EVT:PULSE",
+  "EVT:TIMER_DONE|FOC",
+  "EVT:TIMER_DONE|HOR",
+] as const;
+
+function startsLegacyFrame(value: string): boolean {
+  return LEGACY_FRAME_PREFIXES.some((prefix) => prefix.startsWith(value) || value.startsWith(prefix));
+}
+
+/** Also extracts old firmware notifications, which have neither LF nor an echo protocol. */
+export function takeNotificationFrames(buffer: string, flushLegacyTail = false): FrameSplit {
+  const split = takeLines(buffer);
+  const lines = split.lines;
+  let rest = split.rest;
+  const legacySnapshotPattern = /^OK\|M:[123]\|B:\d{1,3}\|T:\d{1,5}\|W:\d{1,2}\/\d{1,2}/;
+  const legacyEventPatterns = [
+    /^EVT:MODE_NEXT/,
+    /^EVT:WATER_INC/,
+    /^EVT:PULSE/,
+    /^EVT:TIMER_DONE\|(?:FOC|HOR)(?:\|00:00)?/,
+  ];
+
+  while (rest.length > 0) {
+    const snapshot = legacySnapshotPattern.exec(rest);
+    const event = snapshot ? null : legacyEventPatterns
+      .map((pattern) => pattern.exec(rest))
+      .find((match) => match !== null) ?? null;
+    const frame = snapshot?.[0] ?? event?.[0];
+    if (!frame) break;
+
+    const remainder = rest.slice(frame.length);
+    if (remainder.length === 0 && !flushLegacyTail) break;
+    if (remainder.length > 0 && !startsLegacyFrame(remainder)) break;
+
+    lines.push(frame);
+    rest = remainder;
+  }
+
+  if (flushLegacyTail && rest.length > 0) {
+    lines.push(rest);
+    rest = "";
   }
   return { lines, rest };
 }

@@ -17,6 +17,18 @@ export interface NavigationResult {
 
 const EARTH_RADIUS_M = 6_371_000;
 
+export function parseCoordinates(latitudeText: string, longitudeText: string): Coordinates {
+  const latitudeValue = latitudeText.trim().replace(",", ".");
+  const longitudeValue = longitudeText.trim().replace(",", ".");
+  const latitude = Number(latitudeValue);
+  const longitude = Number(longitudeValue);
+  const coordinates = { latitude, longitude };
+  if (!latitudeText.trim() || !longitudeText.trim() || !isValidCoordinates(coordinates)) {
+    throw new RangeError("Ingresá una latitud entre -90 y 90 y una longitud entre -180 y 180.");
+  }
+  return coordinates;
+}
+
 function isValidCoordinates(point: Coordinates): boolean {
   return Number.isFinite(point.latitude)
     && point.latitude >= -90

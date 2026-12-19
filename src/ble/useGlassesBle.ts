@@ -2,12 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   applyCommand,
   defaultSnapshot,
-  frameCommand,
   parseCommand,
   parseInbound,
   reduceInbound,
   serializeCommand,
-  takeLines,
+  serializeForLegacyFirmware,
+  takeNotificationFrames,
   tickSecond,
   type GlassesCommand,
   type GlassesSnapshot,
@@ -58,8 +58,8 @@ export interface GlassesBle {
   connect: () => Promise<void>;
   disconnect: () => void;
   setUseMock: (next: boolean) => void;
-  sendCommand: (command: GlassesCommand | ((state: GlassesSnapshot) => GlassesCommand)) => Promise<void>;
-  sendLine: (line: string) => Promise<void>;
+  sendCommand: (command: GlassesCommand | ((state: GlassesSnapshot) => GlassesCommand)) => Promise<boolean>;
+  sendLine: (line: string) => Promise<boolean>;
   clearLog: () => void;
   simulateModeButton: () => void;
   simulateWaterButton: () => void;
@@ -111,6 +111,8 @@ export function useGlassesBle(): GlassesBle {
   const onValueRef = useRef<((event: Event) => void) | null>(null);
   const onDisconnectRef = useRef<(() => void) | null>(null);
   const bufferRef = useRef("");
+  const rxFlushTimerRef = useRef<number | null>(null);
+  const legacyModeSyncRef = useRef<{ mode: GlassesSnapshot["mode"]; at: number } | null>(null);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const logIdRef = useRef(1);
   const pulseTimerRef = useRef<number | null>(null);
@@ -186,17 +188,35 @@ export function useGlassesBle(): GlassesBle {
   const ingestRx = useCallback((line: string) => {
     pushLog("RX", line);
     const message = parseInbound(line);
+    let duplicateLegacyModeEvent = false;
     if (message.type === "ack") settlePendingAck(message.subject);
     else if (message.type === "snapshot") {
       settlePendingAck("Q");
       lastTickAtRef.current = Date.now();
+      legacyModeSyncRef.current = null;
+    } else if (message.type === "legacySnapshot") {
+      settlePendingAck("Q");
+      settlePendingAck(`M:${message.mode}`);
+      legacyModeSyncRef.current = { mode: message.mode, at: Date.now() };
+      pushLog("SYS", "El estado del firmware no incluye rumbo ni distancia de Calle.");
     } else if (message.type === "timerDone") {
       lastTickAtRef.current = null;
     } else if (message.type === "unknown") {
       pushLog("SYS", `Respuesta no reconocida: ${message.raw || "(vacía)"}`);
     }
+    if (message.type === "modeNext") {
+      const recentSync = legacyModeSyncRef.current;
+      duplicateLegacyModeEvent = recentSync !== null
+        && Date.now() - recentSync.at < 250
+        && snapshotRef.current.mode === recentSync.mode;
+      legacyModeSyncRef.current = null;
+    } else if (message.type !== "legacySnapshot" && message.type !== "snapshot") {
+      legacyModeSyncRef.current = null;
+    }
     if (message.type === "pulse") armPulse();
-    const next = reduceInbound(snapshotRef.current, message);
+    const next = duplicateLegacyModeEvent
+      ? snapshotRef.current
+      : reduceInbound(snapshotRef.current, message);
     if (next !== snapshotRef.current) commit(next);
   }, [armPulse, commit, pushLog, settlePendingAck]);
 
@@ -204,6 +224,8 @@ export function useGlassesBle(): GlassesBle {
     const tx = txRef.current;
     const onValue = onValueRef.current;
     if (tx && onValue) tx.removeEventListener("characteristicvaluechanged", onValue);
+    if (rxFlushTimerRef.current !== null) window.clearTimeout(rxFlushTimerRef.current);
+    rxFlushTimerRef.current = null;
     txRef.current = null;
     rxRef.current = null;
     onValueRef.current = null;
@@ -236,10 +258,20 @@ export function useGlassesBle(): GlassesBle {
       if (!target || !("value" in target)) return;
       const text = notificationText(target as BleCharacteristic);
       if (!text) return;
+      if (rxFlushTimerRef.current !== null) window.clearTimeout(rxFlushTimerRef.current);
+      rxFlushTimerRef.current = null;
       bufferRef.current += text;
-      const split = takeLines(bufferRef.current);
+      const split = takeNotificationFrames(bufferRef.current);
       bufferRef.current = split.rest;
       for (const line of split.lines) ingestRx(line);
+      if (bufferRef.current.startsWith("OK|M:") || bufferRef.current.startsWith("EVT:")) {
+        rxFlushTimerRef.current = window.setTimeout(() => {
+          rxFlushTimerRef.current = null;
+          const flushed = takeNotificationFrames(bufferRef.current, true);
+          bufferRef.current = flushed.rest;
+          for (const line of flushed.lines) ingestRx(line);
+        }, 80);
+      }
     };
     tx.addEventListener("characteristicvaluechanged", onValue);
     onValueRef.current = onValue;
@@ -394,45 +426,50 @@ export function useGlassesBle(): GlassesBle {
 
   const sendCommand = useCallback(async (
     command: GlassesCommand | ((state: GlassesSnapshot) => GlassesCommand),
-  ) => {
+  ): Promise<boolean> => {
     const resolved = typeof command === "function" ? command(snapshotRef.current) : command;
     let line: string;
     try {
       line = serializeCommand(resolved);
     } catch (err) {
       pushLog("SYS", bleErrorMessage(err));
-      return;
+      return false;
     }
     if (statusRef.current !== "connected") {
       pushLog("SYS", "Sin enlace. Conectá el simulador o IRIX-01.");
-      return;
+      return false;
     }
-    pushLog("TX", line);
     if (mockRef.current) {
+      pushLog("TX", line);
       applyLocal(resolved, true);
-      return;
+      return true;
     }
-    const cancelPending = addPendingAck(resolved.type === "query" ? "Q" : line);
+    const wireLine = serializeForLegacyFirmware(resolved);
+    pushLog("TX", wireLine);
+    const cancelPending = resolved.type === "street"
+      ? () => undefined
+      : addPendingAck(resolved.type === "query" ? "Q" : line);
     try {
-      await enqueueWrite(frameCommand(resolved));
+      await enqueueWrite(wireLine);
     } catch (err) {
       cancelPending();
       const message = bleErrorMessage(err);
       setError(message);
       pushLog("SYS", message);
-      return;
+      return false;
     }
     if (resolved.type === "homeTimer") lastTickAtRef.current = Date.now();
     applyLocal(resolved, false);
+    return true;
   }, [addPendingAck, applyLocal, enqueueWrite, pushLog]);
 
-  const sendLine = useCallback(async (raw: string) => {
+  const sendLine = useCallback(async (raw: string): Promise<boolean> => {
     const parsed = parseCommand(raw);
     if (!parsed.ok) {
       pushLog("SYS", parsed.error);
-      return;
+      return false;
     }
-    await sendCommand(parsed.command);
+    return sendCommand(parsed.command);
   }, [pushLog, sendCommand]);
 
   const setUseMock = useCallback((next: boolean) => {
